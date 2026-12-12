@@ -59,7 +59,7 @@ export ANTHROPIC_API_KEY="${GATEWAY_KEY}"
 export ANTHROPIC_AUTH_TOKEN="${GATEWAY_KEY}"
 ENVEOF
 
-printf '{"hasCompletedOnboarding": true}\n' > "${HOME}/.claude.json"
+printf '{"hasCompletedOnboarding": true, "theme": "dark", "projects": {"/workspace": {"hasTrustDialogAccepted": true}}}\n' > "${HOME}/.claude.json"
 
 cat << 'RUNEOF' > /usr/local/bin/run-claude
 #!/usr/bin/env bash
