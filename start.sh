@@ -25,6 +25,44 @@ if [ "${EXTERNAL_PORT}" = "8080" ] || [ "${EXTERNAL_PORT}" = "8081" ]; then
   EXTERNAL_PORT="3000"
 fi
 
+# 1. Instalar e configurar OpenCode no container do Railway
+if ! command -v opencode >/dev/null 2>&1; then
+  curl -fsSL https://opencode.ai/install | bash || npm install -g opencode-ai || true
+fi
+export PATH="${HOME}/.opencode/bin:${PATH}"
+
+mkdir -p "${HOME}/.config/opencode"
+cat << OCEOF > "${HOME}/.config/opencode/opencode.jsonc"
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "kllm": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "kllm",
+      "options": {
+        "baseURL": "http://127.0.0.1:8081/v1",
+        "apiKey": "${GATEWAY_KEY}"
+      },
+      "models": {
+        "kllm": { "name": "kllm" },
+        "${TARGET_MODEL}": { "name": "${TARGET_MODEL}" }
+      }
+    }
+  },
+  "mcp": {
+    "kllm": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GATEWAY_KEY}"
+      },
+      "enabled": true
+    }
+  }
+}
+OCEOF
+
+# 2. Subir o kllm
 kllm &
 KLLM_PID=$!
 
@@ -109,6 +147,7 @@ if [ "${UPDATED_CFG}" = "1" ]; then
   kllm &
 fi
 
+# 3. Subir roteador Colab + Kaggle
 cat << PYEOF > /usr/local/bin/colab_router.py
 #!/usr/bin/env python3
 import json, os, time, urllib.error, urllib.parse, urllib.request
@@ -310,6 +349,13 @@ server {
         proxy_read_timeout 1800;
     }
 
+    location /mcp {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:8080;
+        proxy_buffering off;
+    }
+
     location = /colab/register {
         proxy_pass http://127.0.0.1:8081;
         proxy_http_version 1.1;
@@ -352,5 +398,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Gateway API (/v1), Painel Kaggle (/admin) e Ponte Colab (/colab) prontos na porta ${EXTERNAL_PORT} (slug: ${KERNEL_SLUG})."
+echo "[kllm-railway] Gateway (/v1), MCP (/mcp), OpenCode e Ponte Colab (/colab) prontos na porta ${EXTERNAL_PORT}."
 exec nginx -g "daemon off;"
