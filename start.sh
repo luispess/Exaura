@@ -3,6 +3,7 @@ set -e
 
 GATEWAY_KEY="<REDACTED>"
 KAGGLE_TOKEN="<REDACTED>"
+TARGET_MODEL="qwen3.8-27b-abliterated-iq3"
 
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
 mkdir -p "${HOME}/.kaggle"
@@ -20,29 +21,69 @@ if [ "${EXTERNAL_PORT}" = "8080" ] || [ "${EXTERNAL_PORT}" = "7681" ]; then
   EXTERNAL_PORT="3000"
 fi
 
-echo "[kllm-railway] Inicializando kllm-gateway..."
+echo "[kllm-railway] Inicializando kllm-gateway com modelo ${TARGET_MODEL}..."
 kllm &
 KLLM_PID=$!
 sleep 3
 
-UPDATED_KEY=$(python3 - << PY
-import glob, os, re
-target = "${GATEWAY_KEY}"
+UPDATED_CFG=$(python3 - << PY
+import glob, importlib.util, os, re
+
+target_key = "${GATEWAY_KEY}"
+target_model = "${TARGET_MODEL}"
 changed = False
+
+# Verifica se o slug iq3 ja existe no catalogo nativo do pacote kllm
+native_supported = False
+spec = importlib.util.find_spec("kllm")
+if spec and spec.submodule_search_locations:
+    pkg_dir = spec.submodule_search_locations[0]
+    for root, _, files in os.walk(pkg_dir):
+        for fn in files:
+            if fn.endswith(".py"):
+                try:
+                    if target_model in open(os.path.join(root, fn), errors="ignore").read():
+                        native_supported = True
+                        break
+                except Exception:
+                    pass
+        if native_supported:
+            break
+
 for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/*")):
     for path in glob.glob(pat):
         if os.path.isfile(path):
             txt = open(path, errors="ignore").read()
-            if "sk-kllm-" in txt and target not in txt:
-                new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target, txt)
+            new_txt = txt
+
+            if "sk-kllm-" in new_txt and target_key not in new_txt:
+                new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target_key, new_txt)
+
+            if path.endswith(("config.yaml", "config.yml")):
+                if re.search(r'^default_model\s*:', new_txt, flags=re.M):
+                    new_txt = re.sub(r'^default_model\s*:.*$', f'default_model: {target_model}', new_txt, flags=re.M)
+                if not native_supported and target_model not in new_txt:
+                    if re.search(r'^models\s*:', new_txt, flags=re.M):
+                        new_txt = re.sub(
+                            r'^(models\s*:.*)$',
+                            f'\\1\n  {target_model}: Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF:Q3_K_S',
+                            new_txt,
+                            count=1,
+                            flags=re.M,
+                        )
+                    else:
+                        new_txt += f'\nmodels:\n  {target_model}: Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF:Q3_K_S\n'
+
+            if new_txt != txt:
                 with open(path, "w") as f:
                     f.write(new_txt)
                 changed = True
+
 print("1" if changed else "0")
 PY
 )
 
-if [ "${UPDATED_KEY}" = "1" ]; then
+if [ "${UPDATED_CFG}" = "1" ]; then
   kill "${KLLM_PID}" 2>/dev/null || true
   wait "${KLLM_PID}" 2>/dev/null || true
   kllm &
@@ -55,19 +96,22 @@ export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
 export ANTHROPIC_API_KEY="${GATEWAY_KEY}"
 export ANTHROPIC_AUTH_TOKEN="${GATEWAY_KEY}"
+export ANTHROPIC_MODEL="${TARGET_MODEL}"
+export API_TIMEOUT_MS="1800000"
 ENVEOF
 
 printf '{"hasCompletedOnboarding": true, "theme": "dark", "projects": {"/workspace": {"hasTrustDialogAccepted": true}}}\n' > "${HOME}/.claude.json"
 printf 'set -g mouse on\n' > "${HOME}/.tmux.conf"
 
-cat << 'RUNEOF' > /usr/local/bin/run-claude
+cat << RUNEOF > /usr/local/bin/run-claude
 #!/usr/bin/env bash
 source /etc/profile.d/kllm.sh
 cd /workspace
 echo "=========================================="
+echo "MODELO ATIVO: ${TARGET_MODEL}"
 echo "PAINEL KLLM: https://exaura.up.railway.app/admin"
 echo "=========================================="
-claude-kllm --model qwen3.8-27b-abliterated || claude --model qwen3.8-27b-abliterated || true
+claude-kllm --model ${TARGET_MODEL} || claude --model ${TARGET_MODEL} || true
 exec bash
 RUNEOF
 chmod +x /usr/local/bin/run-claude
@@ -110,7 +154,7 @@ server {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host 127.0.0.1:8080;
-        proxy_read_timeout 600;
+        proxy_read_timeout 1800;
     }
 
     location / {
@@ -141,5 +185,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT}."
+echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (modelo: ${TARGET_MODEL})."
 exec nginx -g "daemon off;"
