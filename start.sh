@@ -106,19 +106,40 @@ server {
         proxy_read_timeout 86400;
     }
 
+    location /v1/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:8080;
+        proxy_read_timeout 600;
+    }
+
     location / {
         auth_basic "KLLM Admin";
         auth_basic_user_file /etc/nginx/.htpasswd;
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host 127.0.0.1:8080;
-        proxy_set_header X-Real-IP 127.0.0.1;
-        proxy_set_header X-Forwarded-For 127.0.0.1;
+        proxy_set_header Origin "http://127.0.0.1:8080";
+        proxy_set_header Referer "http://127.0.0.1:8080/admin";
+        proxy_set_header Authorization "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Envoy-External-Address "";
+        proxy_set_header X-Railway-Edge "";
+        proxy_set_header X-Railway-Request-Id "";
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header True-Client-IP "";
+        proxy_set_header X-Client-IP "";
+        proxy_set_header Via "";
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
     }
 }
 NGINXEOF
 
-echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (/ -> terminal, /admin -> painel kllm)."
+echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT}."
 exec nginx -g "daemon off;"
