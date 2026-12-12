@@ -6,7 +6,7 @@ KAGGLE_TOKEN="KGAT_0bccccb7cce406c07b9f81dfde19763e"
 TARGET_MODEL="qwen3.8-27b-abliterated-iq3"
 
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
-mkdir -p "${HOME}/.kaggle"
+mkdir -p "${HOME}/.kaggle" "${HOME}/.claude"
 printf '%s' "${KAGGLE_TOKEN}" > "${HOME}/.kaggle/access_token"
 chmod 600 "${HOME}/.kaggle/access_token"
 
@@ -33,7 +33,6 @@ target_key = "${GATEWAY_KEY}"
 target_model = "${TARGET_MODEL}"
 changed = False
 
-# Verifica se o slug iq3 ja existe no catalogo nativo do pacote kllm
 native_supported = False
 spec = importlib.util.find_spec("kllm")
 if spec and spec.submodule_search_locations:
@@ -91,6 +90,39 @@ if [ "${UPDATED_CFG}" = "1" ]; then
   sleep 2
 fi
 
+# Pré-aprova chave de API, confiança de pasta e permissões totais no Claude Code
+python3 - << PY
+import json, os
+
+key = "${GATEWAY_KEY}"
+suffix = key[-20:]
+
+with open(os.path.expanduser("~/.claude.json"), "w") as f:
+    json.dump({
+        "hasCompletedOnboarding": True,
+        "theme": "dark",
+        "bypassPermissionsModeAccepted": True,
+        "customApiKeyResponses": {
+            "approved": [suffix],
+            "rejected": []
+        },
+        "projects": {
+            "/workspace": {
+                "hasTrustDialogAccepted": True,
+                "hasCompletedProjectOnboarding": True
+            }
+        }
+    }, f, indent=2)
+
+with open(os.path.expanduser("~/.claude/settings.json"), "w") as f:
+    json.dump({
+        "permissions": {
+            "defaultMode": "bypassPermissions"
+        },
+        "skipDangerousModePermissionPrompt": True
+    }, f, indent=2)
+PY
+
 cat << ENVEOF > /etc/profile.d/kllm.sh
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
@@ -100,7 +132,6 @@ export ANTHROPIC_MODEL="${TARGET_MODEL}"
 export API_TIMEOUT_MS="1800000"
 ENVEOF
 
-printf '{"hasCompletedOnboarding": true, "theme": "dark", "projects": {"/workspace": {"hasTrustDialogAccepted": true}}}\n' > "${HOME}/.claude.json"
 printf 'set -g mouse on\n' > "${HOME}/.tmux.conf"
 
 cat << RUNEOF > /usr/local/bin/run-claude
@@ -111,7 +142,7 @@ echo "=========================================="
 echo "MODELO ATIVO: ${TARGET_MODEL}"
 echo "PAINEL KLLM: https://exaura.up.railway.app/admin"
 echo "=========================================="
-claude-kllm --model ${TARGET_MODEL} || claude --model ${TARGET_MODEL} || true
+claude-kllm --model ${TARGET_MODEL} --dangerously-skip-permissions || claude --model ${TARGET_MODEL} --dangerously-skip-permissions || true
 exec bash
 RUNEOF
 chmod +x /usr/local/bin/run-claude
@@ -185,5 +216,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (modelo: ${TARGET_MODEL})."
+echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (permissões automáticas ativas)."
 exec nginx -g "daemon off;"
