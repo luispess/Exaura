@@ -16,7 +16,7 @@ fi
 
 TERMINAL_USER="${TERMINAL_USER:-admin}"
 EXTERNAL_PORT="${PORT:-3000}"
-if [ "${EXTERNAL_PORT}" = "8080" ]; then
+if [ "${EXTERNAL_PORT}" = "8080" ] || [ "${EXTERNAL_PORT}" = "7681" ]; then
   EXTERNAL_PORT="3000"
 fi
 
@@ -25,7 +25,6 @@ kllm &
 KLLM_PID=$!
 sleep 3
 
-# Mantém a gateway_api_key fixa entre redeploys
 UPDATED_KEY=$(python3 - << PY
 import glob, os, re
 target = "${GATEWAY_KEY}"
@@ -51,44 +50,6 @@ if [ "${UPDATED_KEY}" = "1" ]; then
   sleep 2
 fi
 
-# Registra o token KGAT automaticamente na API local do painel /admin
-python3 - << PY
-import json, urllib.request
-token = "${KAGGLE_TOKEN}"
-base = "http://127.0.0.1:8080"
-try:
-    spec = json.loads(urllib.request.urlopen(base + "/openapi.json", timeout=3).read().decode())
-    for path, methods in spec.get("paths", {}).items():
-        if "post" in methods and any(k in path.lower() for k in ("account", "kaggle", "token", "auth")):
-            for field in ("token", "api_token", "key", "access_token", "credential"):
-                try:
-                    req = urllib.request.Request(
-                        base + path,
-                        data=json.dumps({field: token}).encode(),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    urllib.request.urlopen(req, timeout=3)
-                    break
-                except Exception:
-                    pass
-except Exception:
-    pass
-PY
-
-nohup cloudflared tunnel --url http://127.0.0.1:8080 > /tmp/cf.log 2>&1 &
-ADMIN_URL=""
-for _ in $(seq 1 15); do
-  BASE_CF=$(grep -o 'https://[^ ]*trycloudflare.com' /tmp/cf.log | head -n1 || true)
-  if [ -n "${BASE_CF}" ]; then
-    ADMIN_URL="${BASE_CF}/admin"
-    break
-  fi
-  sleep 1
-done
-echo "${ADMIN_URL:-Aguardando link do tunel...}" > /tmp/admin_url.txt
-echo "[kllm-railway] PAINEL ADMIN: ${ADMIN_URL}"
-
 cat << ENVEOF > /etc/profile.d/kllm.sh
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
@@ -97,13 +58,14 @@ export ANTHROPIC_AUTH_TOKEN="${GATEWAY_KEY}"
 ENVEOF
 
 printf '{"hasCompletedOnboarding": true, "theme": "dark", "projects": {"/workspace": {"hasTrustDialogAccepted": true}}}\n' > "${HOME}/.claude.json"
+printf 'set -g mouse on\n' > "${HOME}/.tmux.conf"
 
 cat << 'RUNEOF' > /usr/local/bin/run-claude
 #!/usr/bin/env bash
 source /etc/profile.d/kllm.sh
 cd /workspace
 echo "=========================================="
-echo "PAINEL KLLM: $(cat /tmp/admin_url.txt)"
+echo "PAINEL KLLM: https://exaura.up.railway.app/admin"
 echo "=========================================="
 claude-kllm --model qwen3.8-27b-abliterated || claude --model qwen3.8-27b-abliterated || true
 exec bash
@@ -111,4 +73,52 @@ RUNEOF
 chmod +x /usr/local/bin/run-claude
 
 tmux new-session -d -s claude /usr/local/bin/run-claude
-exec ttyd -W -p "${EXTERNAL_PORT}" -c "${TERMINAL_USER}:${TERMINAL_PASS}" tmux new-session -A -s claude
+ttyd -W -p 7681 -c "${TERMINAL_USER}:${TERMINAL_PASS}" tmux new-session -A -s claude &
+
+HASHED_PASS=$(openssl passwd -apr1 "${TERMINAL_PASS}")
+printf '%s:%s\n' "${TERMINAL_USER}" "${HASHED_PASS}" > /etc/nginx/.htpasswd
+rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf
+
+cat << NGINXEOF > /etc/nginx/conf.d/kllm.conf
+server {
+    listen ${EXTERNAL_PORT};
+    server_name _;
+
+    location = / {
+        proxy_pass http://127.0.0.1:7681;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+    }
+
+    location = /token {
+        proxy_pass http://127.0.0.1:7681;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+    }
+
+    location = /ws {
+        proxy_pass http://127.0.0.1:7681;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_read_timeout 86400;
+    }
+
+    location / {
+        auth_basic "KLLM Admin";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:8080;
+        proxy_set_header X-Real-IP 127.0.0.1;
+        proxy_set_header X-Forwarded-For 127.0.0.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+NGINXEOF
+
+echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (/ -> terminal, /admin -> painel kllm)."
+exec nginx -g "daemon off;"
