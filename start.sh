@@ -17,11 +17,10 @@ fi
 
 TERMINAL_USER="${TERMINAL_USER:-admin}"
 EXTERNAL_PORT="${PORT:-3000}"
-if [ "${EXTERNAL_PORT}" = "8080" ] || [ "${EXTERNAL_PORT}" = "7681" ]; then
+if [ "${EXTERNAL_PORT}" = "8080" ]; then
   EXTERNAL_PORT="3000"
 fi
 
-echo "[kllm-railway] Inicializando kllm-gateway com modelo ${TARGET_MODEL}..."
 kllm &
 KLLM_PID=$!
 
@@ -90,80 +89,7 @@ if [ "${UPDATED_CFG}" = "1" ]; then
   kill "${KLLM_PID}" 2>/dev/null || true
   wait "${KLLM_PID}" 2>/dev/null || true
   kllm &
-  KLLM_PID=$!
-  for _ in $(seq 1 15); do
-    curl -sf http://127.0.0.1:8080/openapi.json >/dev/null 2>&1 && break
-    sleep 1
-  done
 fi
-
-# Cria usuário não-root 'dev' para permitir --dangerously-skip-permissions
-id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
-mkdir -p /home/dev/.kaggle /home/dev/.config /home/dev/.claude
-cp -r /root/.kaggle/* /home/dev/.kaggle/ 2>/dev/null || true
-cp -r /root/.config/kllm /home/dev/.config/ 2>/dev/null || true
-chown -R dev:dev /workspace /home/dev
-
-python3 - << PY
-import json
-
-key = "${GATEWAY_KEY}"
-suffix = key[-20:]
-
-with open("/home/dev/.claude.json", "w") as f:
-    json.dump({
-        "hasCompletedOnboarding": True,
-        "theme": "dark",
-        "bypassPermissionsModeAccepted": True,
-        "customApiKeyResponses": {
-            "approved": [suffix],
-            "rejected": []
-        },
-        "projects": {
-            "/workspace": {
-                "hasTrustDialogAccepted": True,
-                "hasCompletedProjectOnboarding": True
-            }
-        }
-    }, f, indent=2)
-
-with open("/home/dev/.claude/settings.json", "w") as f:
-    json.dump({
-        "permissions": {
-            "defaultMode": "bypassPermissions"
-        },
-        "skipDangerousModePermissionPrompt": True
-    }, f, indent=2)
-PY
-chown -R dev:dev /home/dev/.claude /home/dev/.claude.json
-
-cat << ENVEOF > /etc/profile.d/kllm.sh
-export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
-export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
-export ANTHROPIC_API_KEY="${GATEWAY_KEY}"
-export ANTHROPIC_AUTH_TOKEN="${GATEWAY_KEY}"
-export ANTHROPIC_MODEL="${TARGET_MODEL}"
-export API_TIMEOUT_MS="1800000"
-ENVEOF
-
-printf 'set -g mouse on\n' > /home/dev/.tmux.conf
-chown dev:dev /home/dev/.tmux.conf
-
-cat << RUNEOF > /usr/local/bin/run-claude
-#!/usr/bin/env bash
-source /etc/profile.d/kllm.sh
-cd /workspace
-echo "=========================================="
-echo "MODELO ATIVO: ${TARGET_MODEL}"
-echo "PAINEL KLLM: https://exaura.up.railway.app/admin"
-echo "=========================================="
-claude-kllm --model ${TARGET_MODEL} --dangerously-skip-permissions || claude --model ${TARGET_MODEL} --dangerously-skip-permissions || true
-exec bash
-RUNEOF
-chmod +x /usr/local/bin/run-claude
-
-su - dev -c "tmux new-session -d -s claude /usr/local/bin/run-claude"
-ttyd -W -p 7681 -c "${TERMINAL_USER}:${TERMINAL_PASS}" su - dev -c "tmux new-session -A -s claude" &
 
 HASHED_PASS=$(openssl passwd -apr1 "${TERMINAL_PASS}")
 printf '%s:%s\n' "${TERMINAL_USER}" "${HASHED_PASS}" > /etc/nginx/.htpasswd
@@ -175,25 +101,7 @@ server {
     server_name _;
 
     location = / {
-        proxy_pass http://127.0.0.1:7681;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-    }
-
-    location = /token {
-        proxy_pass http://127.0.0.1:7681;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-    }
-
-    location = /ws {
-        proxy_pass http://127.0.0.1:7681;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_read_timeout 86400;
+        return 302 /admin;
     }
 
     location /v1/ {
@@ -231,5 +139,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (usuário dev + permissões automáticas)."
+echo "[kllm-railway] Gateway API (/v1) e Painel (/admin) prontos na porta ${EXTERNAL_PORT}."
 exec nginx -g "daemon off;"
