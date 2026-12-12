@@ -2,8 +2,11 @@
 set -e
 
 GATEWAY_KEY="sk-kllm-ZjTJSK8VeV1Eh0fuWI_ZnQzU2q9fgUNG"
-KAGGLE_TOKEN="KGAT_0bccccb7cce406c07b9f81dfde19763e"
+KAGGLE_TOKEN="KGAT_7e9ec0e1b1bb689387b85d3ed40845f1"
 TARGET_MODEL="qwen3.8-27b-abliterated-iq3"
+SLUG_SUFFIX="$(date -u +%H%M%S)"
+KERNEL_SLUG="kllm-ex-${SLUG_SUFFIX}"
+KERNEL_TITLE="kllm ex ${SLUG_SUFFIX}"
 
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
 export PYTHONWARNINGS="ignore::UserWarning"
@@ -34,7 +37,10 @@ UPDATED_CFG=$(python3 - << PY
 import glob, importlib.util, os, re
 
 target_key = "${GATEWAY_KEY}"
+target_token = "${KAGGLE_TOKEN}"
 target_model = "${TARGET_MODEL}"
+k_slug = "${KERNEL_SLUG}"
+k_title = "${KERNEL_TITLE}"
 changed = False
 
 native_supported = False
@@ -49,8 +55,9 @@ if spec and spec.submodule_search_locations:
                     src = open(p, errors="ignore").read()
                     if target_model in src:
                         native_supported = True
-                    new_src = src.replace("kllm-server", "kllm-exaura-1")
-                    new_src = re.sub(r'kllm server', 'kllm exaura 1', new_src, flags=re.IGNORECASE)
+                    new_src = src.replace('"kllm-server"', f'"{k_slug}"').replace("'kllm-server'", f"'{k_slug}'")
+                    new_src = new_src.replace('"kllm server"', f'"{k_title}"').replace("'kllm server'", f"'{k_title}'")
+                    new_src = new_src.replace('"KLLM Server"', f'"{k_title}"').replace("'KLLM Server'", f"'{k_title}'")
                     if new_src != src:
                         open(p, "w").write(new_src)
                         changed = True
@@ -66,8 +73,11 @@ for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/
             if "sk-kllm-" in new_txt and target_key not in new_txt:
                 new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target_key, new_txt)
 
-            new_txt = new_txt.replace("kllm-server", "kllm-exaura-1")
-            new_txt = re.sub(r'kllm server', 'kllm exaura 1', new_txt, flags=re.IGNORECASE)
+            if "KGAT_" in new_txt and target_token not in new_txt:
+                new_txt = re.sub(r'KGAT_[A-Za-z0-9_\-\.]+', target_token, new_txt)
+
+            new_txt = new_txt.replace("kllm-server", k_slug)
+            new_txt = re.sub(r'kllm server', k_title, new_txt, flags=re.IGNORECASE)
 
             if path.endswith(("config.yaml", "config.yml")):
                 if re.search(r'^default_model\s*:', new_txt, flags=re.M):
@@ -342,5 +352,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Gateway API (/v1), Painel Kaggle (/admin) e Ponte Colab (/colab) prontos na porta ${EXTERNAL_PORT}."
+echo "[kllm-railway] Gateway API (/v1), Painel Kaggle (/admin) e Ponte Colab (/colab) prontos na porta ${EXTERNAL_PORT} (slug: ${KERNEL_SLUG})."
 exec nginx -g "daemon off;"
