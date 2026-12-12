@@ -43,14 +43,16 @@ if spec and spec.submodule_search_locations:
     for root, _, files in os.walk(pkg_dir):
         for fn in files:
             if fn.endswith(".py"):
+                p = os.path.join(root, fn)
                 try:
-                    if target_model in open(os.path.join(root, fn), errors="ignore").read():
+                    src = open(p, errors="ignore").read()
+                    if target_model in src:
                         native_supported = True
-                        break
+                    if "kllm-server" in src and "kllm-server-2" not in src:
+                        open(p, "w").write(src.replace("kllm-server", "kllm-server-2"))
+                        changed = True
                 except Exception:
                     pass
-        if native_supported:
-            break
 
 for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/*")):
     for path in glob.glob(pat):
@@ -60,6 +62,9 @@ for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/
 
             if "sk-kllm-" in new_txt and target_key not in new_txt:
                 new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target_key, new_txt)
+
+            if "kllm-server" in new_txt and "kllm-server-2" not in new_txt:
+                new_txt = new_txt.replace("kllm-server", "kllm-server-2")
 
             if path.endswith(("config.yaml", "config.yml")):
                 if re.search(r'^default_model\s*:', new_txt, flags=re.M):
@@ -139,5 +144,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Gateway API (/v1) e Painel (/admin) prontos na porta ${EXTERNAL_PORT}."
+echo "[kllm-railway] Gateway API (/v1) e Painel (/admin) prontos na porta ${EXTERNAL_PORT} (slug: kllm-server-2)."
 exec nginx -g "daemon off;"
