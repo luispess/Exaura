@@ -48,8 +48,10 @@ if spec and spec.submodule_search_locations:
                     src = open(p, errors="ignore").read()
                     if target_model in src:
                         native_supported = True
-                    if "kllm-server" in src and "kllm-server-2" not in src:
-                        open(p, "w").write(src.replace("kllm-server", "kllm-server-2"))
+                    new_src = re.sub(r'kllm-server(?!-2)', 'kllm-server-2', src)
+                    new_src = re.sub(r'kllm server(?! 2)', 'kllm server 2', new_src, flags=re.IGNORECASE)
+                    if new_src != src:
+                        open(p, "w").write(new_src)
                         changed = True
                 except Exception:
                     pass
@@ -63,8 +65,8 @@ for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/
             if "sk-kllm-" in new_txt and target_key not in new_txt:
                 new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target_key, new_txt)
 
-            if "kllm-server" in new_txt and "kllm-server-2" not in new_txt:
-                new_txt = new_txt.replace("kllm-server", "kllm-server-2")
+            new_txt = re.sub(r'kllm-server(?!-2)', 'kllm-server-2', new_txt)
+            new_txt = re.sub(r'kllm server(?! 2)', 'kllm server 2', new_txt, flags=re.IGNORECASE)
 
             if path.endswith(("config.yaml", "config.yml")):
                 if re.search(r'^default_model\s*:', new_txt, flags=re.M):
@@ -144,5 +146,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Gateway API (/v1) e Painel (/admin) prontos na porta ${EXTERNAL_PORT} (slug: kllm-server-2)."
+echo "[kllm-railway] Gateway API (/v1) e Painel (/admin) prontos na porta ${EXTERNAL_PORT}."
 exec nginx -g "daemon off;"
