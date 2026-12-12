@@ -6,7 +6,7 @@ KAGGLE_TOKEN="<REDACTED>"
 TARGET_MODEL="qwen3.8-27b-abliterated-iq3"
 
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
-mkdir -p "${HOME}/.kaggle" "${HOME}/.claude"
+mkdir -p "${HOME}/.kaggle"
 printf '%s' "${KAGGLE_TOKEN}" > "${HOME}/.kaggle/access_token"
 chmod 600 "${HOME}/.kaggle/access_token"
 
@@ -24,7 +24,11 @@ fi
 echo "[kllm-railway] Inicializando kllm-gateway com modelo ${TARGET_MODEL}..."
 kllm &
 KLLM_PID=$!
-sleep 3
+
+for _ in $(seq 1 15); do
+  curl -sf http://127.0.0.1:8080/openapi.json >/dev/null 2>&1 && break
+  sleep 1
+done
 
 UPDATED_CFG=$(python3 - << PY
 import glob, importlib.util, os, re
@@ -87,17 +91,26 @@ if [ "${UPDATED_CFG}" = "1" ]; then
   wait "${KLLM_PID}" 2>/dev/null || true
   kllm &
   KLLM_PID=$!
-  sleep 2
+  for _ in $(seq 1 15); do
+    curl -sf http://127.0.0.1:8080/openapi.json >/dev/null 2>&1 && break
+    sleep 1
+  done
 fi
 
-# Pré-aprova chave de API, confiança de pasta e permissões totais no Claude Code
+# Cria usuário não-root 'dev' para permitir --dangerously-skip-permissions
+id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
+mkdir -p /home/dev/.kaggle /home/dev/.config /home/dev/.claude
+cp -r /root/.kaggle/* /home/dev/.kaggle/ 2>/dev/null || true
+cp -r /root/.config/kllm /home/dev/.config/ 2>/dev/null || true
+chown -R dev:dev /workspace /home/dev
+
 python3 - << PY
-import json, os
+import json
 
 key = "${GATEWAY_KEY}"
 suffix = key[-20:]
 
-with open(os.path.expanduser("~/.claude.json"), "w") as f:
+with open("/home/dev/.claude.json", "w") as f:
     json.dump({
         "hasCompletedOnboarding": True,
         "theme": "dark",
@@ -114,7 +127,7 @@ with open(os.path.expanduser("~/.claude.json"), "w") as f:
         }
     }, f, indent=2)
 
-with open(os.path.expanduser("~/.claude/settings.json"), "w") as f:
+with open("/home/dev/.claude/settings.json", "w") as f:
     json.dump({
         "permissions": {
             "defaultMode": "bypassPermissions"
@@ -122,6 +135,7 @@ with open(os.path.expanduser("~/.claude/settings.json"), "w") as f:
         "skipDangerousModePermissionPrompt": True
     }, f, indent=2)
 PY
+chown -R dev:dev /home/dev/.claude /home/dev/.claude.json
 
 cat << ENVEOF > /etc/profile.d/kllm.sh
 export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
@@ -132,7 +146,8 @@ export ANTHROPIC_MODEL="${TARGET_MODEL}"
 export API_TIMEOUT_MS="1800000"
 ENVEOF
 
-printf 'set -g mouse on\n' > "${HOME}/.tmux.conf"
+printf 'set -g mouse on\n' > /home/dev/.tmux.conf
+chown dev:dev /home/dev/.tmux.conf
 
 cat << RUNEOF > /usr/local/bin/run-claude
 #!/usr/bin/env bash
@@ -147,8 +162,8 @@ exec bash
 RUNEOF
 chmod +x /usr/local/bin/run-claude
 
-tmux new-session -d -s claude /usr/local/bin/run-claude
-ttyd -W -p 7681 -c "${TERMINAL_USER}:${TERMINAL_PASS}" tmux new-session -A -s claude &
+su - dev -c "tmux new-session -d -s claude /usr/local/bin/run-claude"
+ttyd -W -p 7681 -c "${TERMINAL_USER}:${TERMINAL_PASS}" su - dev -c "tmux new-session -A -s claude" &
 
 HASHED_PASS=$(openssl passwd -apr1 "${TERMINAL_PASS}")
 printf '%s:%s\n' "${TERMINAL_USER}" "${HASHED_PASS}" > /etc/nginx/.htpasswd
@@ -216,5 +231,5 @@ server {
 }
 NGINXEOF
 
-echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (permissões automáticas ativas)."
+echo "[kllm-railway] Servidor pronto na porta ${EXTERNAL_PORT} (usuário dev + permissões automáticas)."
 exec nginx -g "daemon off;"
