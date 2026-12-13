@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PORT: "8080"
+      KLLM_INTERNAL_PORT: "18080"
+      ROUTER_PORT: "18081"
+      KLLM_GATEWAY_KEY: "sk-kllm-ci-0123456789abcdef"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sintaxe
+        run: |
+          bash -n start.sh
+          python3 -m py_compile colab_router.py render_nginx.py opencode_bridge.py
+
+      - name: Testes unitários
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validar config do nginx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx
+          sudo touch /etc/nginx/.htpasswd
+          python3 render_nginx.py > /tmp/exaura.conf
+          cat > /tmp/nginx-test.conf <<'EOF'
+          events {}
+          http {
+              error_log /dev/stderr;
+              include /tmp/exaura.conf;
+          }
+          EOF
+          sudo nginx -t -c /tmp/nginx-test.conf -p /tmp

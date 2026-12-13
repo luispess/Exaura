@@ -1,402 +1,287 @@
 #!/usr/bin/env bash
-set -e
+set -Eeuo pipefail
 
-GATEWAY_KEY="sk-kllm-ZjTJSK8VeV1Eh0fuWI_ZnQzU2q9fgUNG"
-KAGGLE_TOKEN="KGAT_7e9ec0e1b1bb689387b85d3ed40845f1"
-TARGET_MODEL="qwen3.8-27b-abliterated-iq3"
-SLUG_SUFFIX="$(date -u +%H%M%S)"
-KERNEL_SLUG="kllm-ex-${SLUG_SUFFIX}"
-KERNEL_TITLE="kllm ex ${SLUG_SUFFIX}"
+log() { printf '[exaura] %s\n' "$*"; }
+die() { printf '[exaura] ERRO: %s\n' "$*" >&2; exit 1; }
 
-export KAGGLE_API_TOKEN="${KAGGLE_TOKEN}"
-export PYTHONWARNINGS="ignore::UserWarning"
-mkdir -p "${HOME}/.kaggle"
-printf '%s' "${KAGGLE_TOKEN}" > "${HOME}/.kaggle/access_token"
-chmod 600 "${HOME}/.kaggle/access_token"
+# ---------------------------------------------------------------------------
+# Segredos obrigatórios (nunca coloque valores reais neste arquivo)
+# ---------------------------------------------------------------------------
+KAGGLE_API_TOKEN="${KAGGLE_API_TOKEN:-${KAGGLE_TOKEN:-}}"
+KLLM_GATEWAY_KEY="${KLLM_GATEWAY_KEY:-${KLLM_API_KEY:-${GATEWAY_API_KEY:-${GATEWAY_KEY:-}}}}"
+TERMINAL_PASS="${TERMINAL_PASS:-}"
 
-if [ -z "${TERMINAL_PASS}" ]; then
-  echo "[ERRO] Defina TERMINAL_PASS nas Variables do Railway."
-  exit 1
-fi
+# Normaliza apenas espaços/quebras de linha acidentais vindos do painel.
+KAGGLE_API_TOKEN="$(printf '%s' "$KAGGLE_API_TOKEN" | tr -d '\r\n')"
+KLLM_GATEWAY_KEY="$(printf '%s' "$KLLM_GATEWAY_KEY" | tr -d '[:space:]')"
 
-TERMINAL_USER="${TERMINAL_USER:-admin}"
+[ -n "$KAGGLE_API_TOKEN" ] || die "defina KAGGLE_API_TOKEN nas Variables do Railway"
+[ -n "$KLLM_GATEWAY_KEY" ] || die "defina KLLM_GATEWAY_KEY nas Variables do Railway"
+[ -n "$TERMINAL_PASS" ] || die "defina TERMINAL_PASS nas Variables do Railway"
+
+[[ "$KAGGLE_API_TOKEN" == KGAT_* ]] || die "KAGGLE_API_TOKEN inválido (esperado KGAT_...)"
+[[ "$KAGGLE_API_TOKEN" != *[[:space:]]* ]] || die "KAGGLE_API_TOKEN contém espaços"
+[[ "$KLLM_GATEWAY_KEY" =~ ^[A-Za-z0-9._~-]{16,}$ ]] || die \
+  "KLLM_GATEWAY_KEY deve ter 16+ caracteres de [A-Za-z0-9._~-] (ex.: openssl rand -hex 32)"
+[[ "$TERMINAL_PASS" != *$'\n'* ]] || die "TERMINAL_PASS não pode conter quebra de linha"
+
+# ---------------------------------------------------------------------------
+# Portas e parâmetros
+# ---------------------------------------------------------------------------
+export HOME="${HOME:-/root}"
+export PYTHONUNBUFFERED=1
+export KLLM_ROOT="${KLLM_ROOT:-$HOME/.config/kllm}"
+
 EXTERNAL_PORT="${PORT:-3000}"
-if [ "${EXTERNAL_PORT}" = "8080" ] || [ "${EXTERNAL_PORT}" = "8081" ]; then
-  EXTERNAL_PORT="3000"
+KLLM_INTERNAL_PORT="${KLLM_INTERNAL_PORT:-18080}"
+ROUTER_PORT="${ROUTER_PORT:-18081}"
+
+validate_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] || die "porta inválida: $1"
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || die "porta fora do intervalo: $1"
+}
+validate_port "$EXTERNAL_PORT"
+validate_port "$KLLM_INTERNAL_PORT"
+validate_port "$ROUTER_PORT"
+[ "$EXTERNAL_PORT" != "$KLLM_INTERNAL_PORT" ] || die "PORT e KLLM_INTERNAL_PORT devem ser distintas"
+[ "$EXTERNAL_PORT" != "$ROUTER_PORT" ] || die "PORT e ROUTER_PORT devem ser distintas"
+[ "$KLLM_INTERNAL_PORT" != "$ROUTER_PORT" ] || die "KLLM_INTERNAL_PORT e ROUTER_PORT devem ser distintas"
+
+EXAURA_MODEL="${EXAURA_MODEL:-qwen3.8-27b-abliterated-iq3}"
+EXAURA_KERNEL_SLUG="${EXAURA_KERNEL_SLUG:-exaura}"
+COLAB_ALLOWED_HOSTS="${COLAB_ALLOWED_HOSTS:-}"
+COLAB_UPSTREAM_KEY="${COLAB_UPSTREAM_KEY:-}"
+PUBLIC_HOST="${EXAURA_PUBLIC_HOST:-${RAILWAY_PUBLIC_DOMAIN:-}}"
+PUBLIC_HOST="${PUBLIC_HOST#http://}"
+PUBLIC_HOST="${PUBLIC_HOST#https://}"
+PUBLIC_HOST="${PUBLIC_HOST%%/*}"
+if [[ "$PUBLIC_HOST" =~ ^([^:]+):[0-9]+$ ]]; then
+  PUBLIC_HOST="${BASH_REMATCH[1]}"
 fi
 
-# 1. Instalar e configurar OpenCode no container do Railway
+[[ "$EXAURA_MODEL" =~ ^[A-Za-z0-9._-]+$ ]] || die "EXAURA_MODEL inválido"
+[[ "$EXAURA_KERNEL_SLUG" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die \
+  "EXAURA_KERNEL_SLUG inválido (use letras minúsculas, números e hífen)"
+[[ "$PUBLIC_HOST" =~ ^[A-Za-z0-9.:-]*$ ]] || die "EXAURA_PUBLIC_HOST inválido"
+[[ "$COLAB_ALLOWED_HOSTS" =~ ^[A-Za-z0-9.*,_-]*$ ]] || die "COLAB_ALLOWED_HOSTS inválido"
+[[ "$COLAB_UPSTREAM_KEY" =~ ^[A-Za-z0-9._~-]*$ ]] || die "COLAB_UPSTREAM_KEY inválido"
+
+KLLM_BIN="$(command -v kllm || true)"
+SUPERVISORD_BIN="$(command -v supervisord || true)"
+PYTHON_BIN="$(command -v python3 || true)"
+NGINX_BIN="$(command -v nginx || true)"
+[ -n "$KLLM_BIN" ] || die "kllm não encontrado no PATH"
+[ -n "$SUPERVISORD_BIN" ] || die "supervisord não encontrado (instale o pacote supervisor)"
+[ -n "$PYTHON_BIN" ] || die "python3 não encontrado"
+[ -n "$NGINX_BIN" ] || die "nginx não encontrado"
+
+KLLM_CONFIG="$KLLM_ROOT/config.yaml"
+
+log "modelo=$EXAURA_MODEL kernel=$EXAURA_KERNEL_SLUG porta=$EXTERNAL_PORT"
+[ -n "$PUBLIC_HOST" ] || log \
+  "aviso: EXAURA_PUBLIC_HOST/RAILWAY_PUBLIC_DOMAIN vazio; o /admin pode recusar o Host público"
+[ -n "$COLAB_ALLOWED_HOSTS" ] || log \
+  "aviso: COLAB_ALLOWED_HOSTS vazio; o registro de workers Colab está desativado"
+
+# ---------------------------------------------------------------------------
+# Token do Kaggle
+# ---------------------------------------------------------------------------
+install -d -m 700 "$HOME/.kaggle"
+umask 077
+printf '%s' "$KAGGLE_API_TOKEN" > "$HOME/.kaggle/access_token"
+chmod 600 "$HOME/.kaggle/access_token"
+umask 022
+
+# ---------------------------------------------------------------------------
+# OpenCode (opcional; o gateway não depende dele)
+# ---------------------------------------------------------------------------
 if ! command -v opencode >/dev/null 2>&1; then
+  log "instalando OpenCode..."
   curl -fsSL https://opencode.ai/install | bash || npm install -g opencode-ai || true
 fi
-export PATH="${HOME}/.opencode/bin:${PATH}"
+export PATH="$HOME/.opencode/bin:$PATH"
+if command -v opencode >/dev/null 2>&1; then
+  install -d -m 700 "$HOME/.config/opencode"
+  "$PYTHON_BIN" - "$KLLM_GATEWAY_KEY" "$ROUTER_PORT" "$KLLM_INTERNAL_PORT" \
+    "$EXAURA_MODEL" "$HOME/.config/opencode/opencode.jsonc" <<'PY'
+import json
+import sys
 
-mkdir -p "${HOME}/.config/opencode"
-cat << OCEOF > "${HOME}/.config/opencode/opencode.jsonc"
-{
-  "\$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "kllm": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "kllm",
-      "options": {
-        "baseURL": "http://127.0.0.1:8081/v1",
-        "apiKey": "${GATEWAY_KEY}"
-      },
-      "models": {
-        "kllm": { "name": "kllm" },
-        "${TARGET_MODEL}": { "name": "${TARGET_MODEL}" }
-      }
-    }
-  },
-  "mcp": {
-    "kllm": {
-      "type": "remote",
-      "url": "http://127.0.0.1:8080/mcp",
-      "headers": {
-        "Authorization": "Bearer ${GATEWAY_KEY}"
-      },
-      "enabled": true
-    }
-  }
+key, router_port, kllm_port, model, path = sys.argv[1:6]
+cfg = {
+    "$schema": "https://opencode.ai/config.json",
+    "provider": {
+        "kllm": {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "kllm",
+            "options": {
+                "baseURL": f"http://127.0.0.1:{router_port}/v1",
+                "apiKey": key,
+            },
+            "models": {
+                "kllm": {"name": "kllm"},
+                model: {"name": model},
+            },
+        }
+    },
+    "mcp": {
+        "kllm": {
+            "type": "remote",
+            "url": f"http://127.0.0.1:{kllm_port}/mcp",
+            "headers": {"Authorization": f"Bearer {key}"},
+            "enabled": True,
+        }
+    },
 }
-OCEOF
-
-# 2. Subir o kllm
-kllm &
-KLLM_PID=$!
-
-for _ in $(seq 1 15); do
-  curl -sf http://127.0.0.1:8080/openapi.json >/dev/null 2>&1 && break
-  sleep 1
-done
-
-UPDATED_CFG=$(python3 - << PY
-import glob, importlib.util, os, re
-
-target_key = "${GATEWAY_KEY}"
-target_token = "${KAGGLE_TOKEN}"
-target_model = "${TARGET_MODEL}"
-k_slug = "${KERNEL_SLUG}"
-k_title = "${KERNEL_TITLE}"
-changed = False
-
-native_supported = False
-spec = importlib.util.find_spec("kllm")
-if spec and spec.submodule_search_locations:
-    pkg_dir = spec.submodule_search_locations[0]
-    for root, _, files in os.walk(pkg_dir):
-        for fn in files:
-            if fn.endswith(".py"):
-                p = os.path.join(root, fn)
-                try:
-                    src = open(p, errors="ignore").read()
-                    if target_model in src:
-                        native_supported = True
-                    new_src = src.replace('"kllm-server"', f'"{k_slug}"').replace("'kllm-server'", f"'{k_slug}'")
-                    new_src = new_src.replace('"kllm server"', f'"{k_title}"').replace("'kllm server'", f"'{k_title}'")
-                    new_src = new_src.replace('"KLLM Server"', f'"{k_title}"').replace("'KLLM Server'", f"'{k_title}'")
-                    if new_src != src:
-                        open(p, "w").write(new_src)
-                        changed = True
-                except Exception:
-                    pass
-
-for pat in (os.path.expanduser("~/.kllm/*"), os.path.expanduser("~/.config/kllm/*")):
-    for path in glob.glob(pat):
-        if os.path.isfile(path):
-            txt = open(path, errors="ignore").read()
-            new_txt = txt
-
-            if "sk-kllm-" in new_txt and target_key not in new_txt:
-                new_txt = re.sub(r'sk-kllm-[A-Za-z0-9_\-\.]+', target_key, new_txt)
-
-            if "KGAT_" in new_txt and target_token not in new_txt:
-                new_txt = re.sub(r'KGAT_[A-Za-z0-9_\-\.]+', target_token, new_txt)
-
-            new_txt = new_txt.replace("kllm-server", k_slug)
-            new_txt = re.sub(r'kllm server', k_title, new_txt, flags=re.IGNORECASE)
-
-            if path.endswith(("config.yaml", "config.yml")):
-                if re.search(r'^default_model\s*:', new_txt, flags=re.M):
-                    new_txt = re.sub(r'^default_model\s*:.*$', f'default_model: {target_model}', new_txt, flags=re.M)
-                if not native_supported and target_model not in new_txt:
-                    if re.search(r'^models\s*:', new_txt, flags=re.M):
-                        new_txt = re.sub(
-                            r'^(models\s*:.*)$',
-                            f'\\1\n  {target_model}: Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF:Q3_K_S',
-                            new_txt,
-                            count=1,
-                            flags=re.M,
-                        )
-                    else:
-                        new_txt += f'\nmodels:\n  {target_model}: Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF:Q3_K_S\n'
-
-            if new_txt != txt:
-                with open(path, "w") as f:
-                    f.write(new_txt)
-                changed = True
-
-print("1" if changed else "0")
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
 PY
-)
-
-if [ "${UPDATED_CFG}" = "1" ]; then
-  kill "${KLLM_PID}" 2>/dev/null || true
-  wait "${KLLM_PID}" 2>/dev/null || true
-  kllm &
+  chmod 600 "$HOME/.config/opencode/opencode.jsonc"
+else
+  log "aviso: OpenCode não instalado; seguindo sem ele"
 fi
 
-# 3. Subir roteador Colab + Kaggle
-cat << PYEOF > /usr/local/bin/colab_router.py
-#!/usr/bin/env python3
-import json, os, time, urllib.error, urllib.parse, urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+# ---------------------------------------------------------------------------
+# kllm
+# ---------------------------------------------------------------------------
+if [ ! -f "$KLLM_CONFIG" ]; then
+  log "criando configuração do kllm..."
+  if ! "$KLLM_BIN" init --non-interactive \
+      --account "kg1=$HOME/.kaggle/access_token" \
+      --api-key "$KLLM_GATEWAY_KEY" \
+      --no-gist --no-network; then
+    log "kllm init falhou; tentando bootstrap via 'kllm serve'..."
+    "$KLLM_BIN" serve --no-browser >/tmp/kllm-bootstrap.log 2>&1 &
+    boot_pid=$!
+    for _ in $(seq 1 45); do
+      [ -f "$KLLM_CONFIG" ] && break
+      sleep 1
+    done
+    kill "$boot_pid" 2>/dev/null || true
+    wait "$boot_pid" 2>/dev/null || true
+    pkill -f "kllm serve --no-browser" 2>/dev/null || true
+  fi
+fi
+[ -f "$KLLM_CONFIG" ] || die \
+  "não foi possível criar $KLLM_CONFIG; veja /tmp/kllm-bootstrap.log"
 
-GATEWAY_KEY = "${GATEWAY_KEY}"
-KLLM_LOCAL = "http://127.0.0.1:8080"
-STATE_FILE = "/tmp/colab_state.json"
+# Usa as chaves suportadas pelo kllm em vez de reescrever site-packages.
+"$PYTHON_BIN" - "$KLLM_GATEWAY_KEY" "$KLLM_INTERNAL_PORT" "$EXAURA_MODEL" \
+  "$EXAURA_KERNEL_SLUG" "$PUBLIC_HOST" <<'PY'
+import sys
 
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {"url": "", "model": "", "updated_at": 0, "manual": False}
-    try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return {"url": "", "model": "", "updated_at": 0, "manual": False}
+import yaml
+from gateway import common
 
-def save_state(url, model="", manual=False):
-    with open(STATE_FILE, "w") as f:
-        json.dump({
-            "url": url.strip().rstrip("/"),
-            "model": model.strip(),
-            "updated_at": time.time(),
-            "manual": manual,
-        }, f)
+key, port, model, slug, public_host = sys.argv[1:6]
+path = common.CONFIG_FILE
+with open(path, encoding="utf-8") as fh:
+    cfg = yaml.safe_load(fh) or {}
 
-def active_colab_url():
-    st = load_state()
-    url = st.get("url", "")
-    if not url:
-        return None
-    ttl = 14400 if st.get("manual") else 180
-    if time.time() - st.get("updated_at", 0) > ttl:
-        save_state("")
-        return None
-    return url
+cfg["gateway_api_key"] = key
+cfg["relay_host"] = "127.0.0.1"
+cfg["relay_port"] = int(port)
+cfg["webui_port"] = int(port) + 2
+cfg["default_model"] = model
+cfg["kernel_slug"] = slug
+cfg.pop("models", None)
+if public_host:
+    cfg["admin_allowed_hosts"] = [public_host]
+else:
+    cfg.pop("admin_allowed_hosts", None)
 
-class RouterHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+with open(path, "w", encoding="utf-8") as fh:
+    yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
+path.chmod(0o600)
+print(f"[exaura] config do kllm atualizada: {path}")
+PY
 
-    def log_message(self, fmt, *args):
-        pass
+# ---------------------------------------------------------------------------
+# nginx
+# ---------------------------------------------------------------------------
+HASHED_PASS="$(openssl passwd -6 "$TERMINAL_PASS" 2>/dev/null || openssl passwd -apr1 "$TERMINAL_PASS")"
+umask 077
+printf '%s:%s\n' "${TERMINAL_USER:-admin}" "$HASHED_PASS" > /etc/nginx/.htpasswd
+# O master do nginx roda como root, mas os workers rodam como www-data.
+chown root:www-data /etc/nginx/.htpasswd 2>/dev/null || true
+chmod 640 /etc/nginx/.htpasswd
 
-    def _send_json(self, code, obj):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _check_key(self):
-        auth = self.headers.get("Authorization", "")
-        xkey = self.headers.get("x-api-key", "")
-        return auth == f"Bearer {GATEWAY_KEY}" or xkey == GATEWAY_KEY
-
-    def _forward(self, base_url):
-        target = base_url + self.path
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length > 0 else None
-        headers = {}
-        for k, v in self.headers.items():
-            lk = k.lower()
-            if lk not in ("host", "content-length", "transfer-encoding", "connection", "accept-encoding"):
-                headers[k] = v
-        headers["Accept-Encoding"] = "identity"
-        req = urllib.request.Request(target, data=body, headers=headers, method=self.command)
-        try:
-            with urllib.request.urlopen(req, timeout=1800) as resp:
-                self.send_response(resp.status)
-                for k, v in resp.headers.items():
-                    lk = k.lower()
-                    if lk not in ("transfer-encoding", "connection", "content-length"):
-                        self.send_header(k, v)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                while True:
-                    chunk = resp.read(4096)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                return True
-        except urllib.error.HTTPError as e:
-            err_body = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-            self.send_header("Content-Length", str(len(err_body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(err_body)
-            return True
-        except Exception:
-            return False
-
-    def _handle_all(self):
-        if self.path == "/colab/register" and self.command == "POST":
-            if not self._check_key():
-                return self._send_json(401, {"error": "unauthorized"})
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            url = payload.get("url", "").strip()
-            if not url.startswith("http"):
-                return self._send_json(400, {"error": "invalid url"})
-            save_state(url, payload.get("model", "colab-gpu"), bool(payload.get("manual", False)))
-            return self._send_json(200, {"ok": True, "colab_url": url})
-
-        if self.path == "/colab/clear" and self.command == "POST":
-            save_state("")
-            if "application/json" in self.headers.get("Accept", ""):
-                return self._send_json(200, {"ok": True})
-            self.send_response(302)
-            self.send_header("Location", "/colab")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-
-        if self.path == "/colab/set" and self.command == "POST":
-            length = int(self.headers.get("Content-Length", "0"))
-            form = urllib.parse.parse_qs(self.rfile.read(length).decode())
-            url = form.get("url", [""])[0].strip()
-            if url.startswith("http"):
-                save_state(url, "colab-manual", manual=True)
-            self.send_response(302)
-            self.send_header("Location", "/colab")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-
-        if self.path in ("/colab", "/colab/") and self.command == "GET":
-            c_url = active_colab_url()
-            st = load_state()
-            status_txt = f"ATIVO ({c_url})" if c_url else "INATIVO (usando Kaggle fallback)"
-            color = "#22c55e" if c_url else "#eab308"
-            html = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>Exaura Colab Bridge</title></head>
-            <body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:20px;max-width:520px;margin:auto">
-            <h2>Exaura — Ponte Google Colab</h2>
-            <p>Backend atual: <strong style="color:{color}">{status_txt}</strong></p>
-            <p style="font-size:13px;color:#94a3b8">Modelo Colab: {st.get("model") or "-"}</p>
-            <form method="POST" action="/colab/set" style="margin-top:16px">
-              <input name="url" placeholder="https://xxxx.trycloudflare.com" style="width:100%;padding:12px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box">
-              <button type="submit" style="margin-top:10px;width:100%;padding:12px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-weight:bold">Ativar URL do Colab</button>
-            </form>
-            <form method="POST" action="/colab/clear" style="margin-top:10px">
-              <button type="submit" style="width:100%;padding:12px;border:1px solid #475569;border-radius:8px;background:transparent;color:#cbd5e1">Desativar Colab (Voltar para Kaggle)</button>
-            </form>
-            <p style="margin-top:20px"><a href="/admin" style="color:#38bdf8">← Voltar para /admin (Kaggle)</a></p>
-            </body></html>""".encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
-            self.end_headers()
-            self.wfile.write(html)
-            return
-
-        c_url = active_colab_url()
-        if c_url:
-            if self._forward(c_url):
-                return
-            save_state("")
-
-        if not self._forward(KLLM_LOCAL):
-            self._send_json(502, {"error": "Nenhum worker Colab ou Kaggle disponivel"})
-
-    do_GET = _handle_all
-    do_POST = _handle_all
-    do_PUT = _handle_all
-    do_DELETE = _handle_all
-    do_OPTIONS = _handle_all
-    do_HEAD = _handle_all
-
-if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", 8081), RouterHandler).serve_forever()
-PYEOF
-
-chmod +x /usr/local/bin/colab_router.py
-python3 /usr/local/bin/colab_router.py &
-
-HASHED_PASS=$(openssl passwd -apr1 "${TERMINAL_PASS}")
-printf '%s:%s\n' "${TERMINAL_USER}" "${HASHED_PASS}" > /etc/nginx/.htpasswd
 rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf
+PORT="$EXTERNAL_PORT" \
+KLLM_INTERNAL_PORT="$KLLM_INTERNAL_PORT" \
+ROUTER_PORT="$ROUTER_PORT" \
+KLLM_GATEWAY_KEY="$KLLM_GATEWAY_KEY" \
+  "$PYTHON_BIN" /app/render_nginx.py > /etc/nginx/conf.d/exaura.conf
+chmod 600 /etc/nginx/conf.d/exaura.conf
+umask 022
 
-cat << NGINXEOF > /etc/nginx/conf.d/kllm.conf
-server {
-    listen ${EXTERNAL_PORT};
-    server_name _;
+# ---------------------------------------------------------------------------
+# Supervisor: mantém kllm, roteador e nginx vivos e propaga SIGTERM
+# ---------------------------------------------------------------------------
+cat > /etc/supervisor/exaura.conf <<SUPEOF
+[supervisord]
+nodaemon=true
+logfile=/dev/stdout
+logfile_maxbytes=0
+pidfile=/tmp/supervisord.pid
+childlogdir=/tmp
+user=root
 
-    location = / {
-        return 302 /admin;
-    }
+[program:kllm]
+command=$KLLM_BIN serve --no-browser
+directory=/workspace
+autostart=true
+autorestart=true
+startsecs=5
+startretries=10
+stopasgroup=true
+killasgroup=true
+stopsignal=TERM
+stopwaitsecs=30
+environment=HOME="$HOME",PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",KLLM_ROOT="$KLLM_ROOT",KLLM_RELAY="http://127.0.0.1:${KLLM_INTERNAL_PORT}",PYTHONUNBUFFERED="1"
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+priority=10
 
-    location /v1/ {
-        proxy_pass http://127.0.0.1:8081;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_buffering off;
-        proxy_read_timeout 1800;
-    }
+[program:router]
+command=$PYTHON_BIN /app/colab_router.py
+directory=/app
+autostart=true
+autorestart=true
+startsecs=2
+startretries=10
+stopasgroup=true
+killasgroup=true
+stopsignal=TERM
+stopwaitsecs=10
+environment=HOME="$HOME",PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",KLLM_GATEWAY_KEY="$KLLM_GATEWAY_KEY",KLLM_INTERNAL_URL="http://127.0.0.1:${KLLM_INTERNAL_PORT}",ROUTER_PORT="$ROUTER_PORT",COLAB_ALLOWED_HOSTS="$COLAB_ALLOWED_HOSTS",COLAB_UPSTREAM_KEY="$COLAB_UPSTREAM_KEY",PYTHONUNBUFFERED="1"
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+priority=20
 
-    location /mcp {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host 127.0.0.1:8080;
-        proxy_buffering off;
-    }
+[program:nginx]
+command=$NGINX_BIN -g "daemon off;"
+directory=/app
+autostart=true
+autorestart=true
+startsecs=2
+startretries=10
+stopasgroup=true
+killasgroup=true
+stopsignal=TERM
+stopwaitsecs=10
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+priority=30
+SUPEOF
+chmod 600 /etc/supervisor/exaura.conf
 
-    location = /colab/register {
-        proxy_pass http://127.0.0.1:8081;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-    }
-
-    location /colab {
-        auth_basic "KLLM Admin";
-        auth_basic_user_file /etc/nginx/.htpasswd;
-        proxy_pass http://127.0.0.1:8081;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-    }
-
-    location / {
-        auth_basic "KLLM Admin";
-        auth_basic_user_file /etc/nginx/.htpasswd;
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host 127.0.0.1:8080;
-        proxy_set_header Origin "http://127.0.0.1:8080";
-        proxy_set_header Referer "http://127.0.0.1:8080/admin";
-        proxy_set_header Authorization "";
-        proxy_set_header X-Real-IP "";
-        proxy_set_header X-Forwarded-For "";
-        proxy_set_header X-Forwarded-Host "";
-        proxy_set_header X-Forwarded-Proto "";
-        proxy_set_header X-Forwarded-Port "";
-        proxy_set_header Forwarded "";
-        proxy_set_header X-Envoy-External-Address "";
-        proxy_set_header X-Railway-Edge "";
-        proxy_set_header X-Railway-Request-Id "";
-        proxy_set_header CF-Connecting-IP "";
-        proxy_set_header True-Client-IP "";
-        proxy_set_header X-Client-IP "";
-        proxy_set_header Via "";
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
-}
-NGINXEOF
-
-echo "[kllm-railway] Gateway (/v1), MCP (/mcp), OpenCode e Ponte Colab (/colab) prontos na porta ${EXTERNAL_PORT}."
-exec nginx -g "daemon off;"
+log "iniciando supervisor..."
+exec "$SUPERVISORD_BIN" -n -c /etc/supervisor/exaura.conf
