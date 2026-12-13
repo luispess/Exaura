@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+kaggle.json
+access_token
+__pycache__
+*.pyc
+*.pyo
+tests
+README.md
+SECURITY.md
