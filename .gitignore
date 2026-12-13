@@ -1,5 +1,10 @@
 .env
+.env.*
+!.env.example
 kaggle.json
 access_token
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+.venv/
